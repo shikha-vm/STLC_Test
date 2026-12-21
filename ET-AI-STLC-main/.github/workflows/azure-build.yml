@@ -1,0 +1,107 @@
+name: Azure images
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Protected build environment
+        type: environment
+        required: true
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+    outputs:
+      worker-image:
+        value: ${{ jobs.build.outputs.worker-image }}
+      webhook-image:
+        value: ${{ jobs.build.outputs.webhook-image }}
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: azure-build-${{ inputs.environment }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    environment: ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      worker-image: ${{ steps.images.outputs.worker }}
+      webhook-image: ${{ steps.images.outputs.webhook }}
+    env:
+      PYTHON_DOTENV_DISABLED: "1"
+      STLC_TELEMETRY_ENABLED: "false"
+      LANGFUSE_TRACING_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - name: Private package access through OIDC
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a
+        with:
+          role-to-assume: ${{ vars.AWS_CI_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Install the complete Azure lock and retain approved wheels
+        env:
+          PACKAGE_DOMAIN: ${{ vars.CODEARTIFACT_DOMAIN }}
+          PACKAGE_OWNER: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+          PACKAGE_REPOSITORY: ${{ vars.CODEARTIFACT_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          : "${PACKAGE_DOMAIN:?}" "${PACKAGE_OWNER:?}" "${PACKAGE_REPOSITORY:?}"
+          aws codeartifact login --tool pip --duration-seconds 900 \
+            --domain "$PACKAGE_DOMAIN" --domain-owner "$PACKAGE_OWNER" \
+            --repository "$PACKAGE_REPOSITORY"
+          python -m pip download --require-hashes -r src/requirements.azure.txt \
+            --dest "$RUNNER_TEMP/stlc-wheels"
+          python -m pip install --no-index --find-links "$RUNNER_TEMP/stlc-wheels" \
+            --require-hashes -r src/requirements.azure.txt
+          python -m pip check
+      - name: Application and deployment checks
+        run: |
+          python -m pytest -q src/tests
+          python -m unittest discover -s deployment/azure/tests -v
+          bash -n deployment/azure/build.sh
+          az bicep install --version v0.47.16
+          az bicep build --file deployment/azure/main.bicep --outfile "$RUNNER_TEMP/stlc-template.json"
+      - name: Azure registry login through OIDC
+        uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5 # v2.3.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+      - name: Build, launch the browser and publish both image digests
+        env:
+          ACR_NAME: ${{ vars.AZURE_ACR_NAME }}
+        run: |
+          bash deployment/azure/build.sh "$ACR_NAME" "$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            "$RUNNER_TEMP/stlc-wheels" "$RUNNER_TEMP/stlc-images"
+      - name: Export image references
+        id: images
+        run: |
+          python - <<'PY'
+          import json,os
+          from pathlib import Path
+          data=json.loads((Path(os.environ['RUNNER_TEMP'])/'stlc-images/images.json').read_text())
+          with open(os.environ['GITHUB_OUTPUT'],'a') as output:
+              for role,image in data['images'].items():
+                  output.write(f'{role}={image}\n')
+          PY
+      - name: Retain immutable image references
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: azure-images-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/stlc-images/images.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Remove transient package login
+        if: always()
+        run: python -m pip config unset global.index-url >/dev/null 2>&1 || true

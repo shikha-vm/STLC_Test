@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "src"
+version = "0.1.0"
+description = "AI-Led STLC"
+dependencies = [
+    "andromeda[openai,ops]==1.3.0",
+    "certifi>=2026.10.19",
+    "opentelemetry-api>=1.45.2,<2",
+    "langfuse==4.15.1",
+    "httpx>=0.27.0",
+    "cryptography>=50.0.1",
+    "soupsieve>=4.0.0,<5",
+    "starlette>=1.3.1,<2",
+    "PyJWT[crypto]>=2.15.0,<3",
+    "python-dotenv>=1.2.2,<2",
+    "azure-identity>=1.25,<2",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "mammoth>=1.8.0",
+    "markitdown>=0.0.1a3",
+]
+
+[project.optional-dependencies]
+runtime-aws = ["andromeda[runtime-aws]==1.3.0"]
+runtime-azure = ["andromeda[runtime-azure]==1.3.0", "azure-keyvault-secrets>=4.8,<5", "azure-servicebus>=7.14,<8", "aiohttp>=3.14.4,<4", "multidict>=6.9.1,<7", "oauthlib>=4.0.1,<5"]
+test = [
+    "pytest>=8.0.0",
+    "pytest-mock>=3.14.0",
+]
+
+[project.scripts]
+src = "src.main:main"
+azure-devops-webhook = "src.webhooks.azure_devops_webhook:main"
+jira-webhook = "src.webhooks.jira_webhook:main"
+rally-webhook = "src.webhooks.rally_webhook:main"
+gitlab-webhook = "src.webhooks.gitlab_webhook:main"
+github-webhook = "src.webhooks.github_webhook:main"
+bitbucket-webhook = "src.webhooks.bitbucket_webhook:main"
+api = "src.api:main"
+
+[tool.pytest.ini_options]
+testpaths = ["src/tests"]
+pythonpath = ["."]

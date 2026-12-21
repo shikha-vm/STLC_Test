@@ -1,0 +1,5 @@
+# Visible teams with repository Write access own review.
+* @VM-AI-Emerging-Tech/stlc
+/.github/ @VM-AI-Emerging-Tech/core
+/infra/ @VM-AI-Emerging-Tech/core
+**/Dockerfile @VM-AI-Emerging-Tech/core

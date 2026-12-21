@@ -1,0 +1,3 @@
+# Complete AWS runtime profile; common integration dependencies remain shared.
+-r requirements.in
+andromeda[runtime-aws]==1.3.0

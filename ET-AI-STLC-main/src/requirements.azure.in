@@ -1,0 +1,8 @@
+# Complete Azure runtime profile; common integration dependencies remain shared.
+-r requirements.in
+andromeda[runtime-azure]==1.3.0
+azure-keyvault-secrets>=4.8,<5
+azure-servicebus>=7.14,<8
+aiohttp>=3.14.4,<4
+multidict>=6.9.1,<7
+oauthlib>=4.0.1,<5

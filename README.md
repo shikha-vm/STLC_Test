@@ -1,2 +1,0 @@
-# STLC_Test
-STLC

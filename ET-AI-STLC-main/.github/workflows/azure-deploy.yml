@@ -1,0 +1,143 @@
+name: Azure deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Protected target environment
+        type: environment
+        required: true
+      operation:
+        description: Infrastructure bootstrap/update or application release
+        type: choice
+        options: [infrastructure, release]
+        required: true
+      apply:
+        description: Apply the reviewed configuration (false produces a plan)
+        type: boolean
+        default: false
+      worker_image:
+        description: Release only - immutable worker image from Azure images
+        type: string
+      webhook_image:
+        description: Release only - immutable webhook image from Azure images
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: azure-deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment: ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHON_DOTENV_DISABLED: "1"
+      STLC_TELEMETRY_ENABLED: "false"
+      LANGFUSE_TRACING_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - name: Write reviewed non-secret configuration
+        env:
+          DEPLOYMENT_CONFIG: ${{ vars.STLC_AZURE_CONFIG_JSON }}
+          EXPECTED_SUBSCRIPTION: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          WORKER_IMAGE: ${{ inputs.worker_image }}
+          WEBHOOK_IMAGE: ${{ inputs.webhook_image }}
+        run: |
+          python - <<'PY'
+          import json,os
+          from pathlib import Path
+          from deployment.azure.deploy import load_config
+          folder=Path(os.environ['RUNNER_TEMP'])/'stlc-deployment'
+          folder.mkdir(mode=0o700)
+          path=folder/'config.json'
+          path.write_text(os.environ['DEPLOYMENT_CONFIG'])
+          path.chmod(0o600)
+          config=load_config(path)
+          if config['subscriptionId'] != os.environ['EXPECTED_SUBSCRIPTION']:
+              raise SystemExit('Configuration subscription differs from the Azure login target')
+          (folder/'images.json').write_text(json.dumps({'images':{
+              'worker':os.environ['WORKER_IMAGE'],'webhook':os.environ['WEBHOOK_IMAGE']}}))
+          PY
+      - name: Azure login through OIDC
+        uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5 # v2.3.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Infrastructure plan or apply
+        if: inputs.operation == 'infrastructure'
+        env:
+          APPLY: ${{ inputs.apply }}
+        run: |
+          set -euo pipefail
+          az bicep install --version v0.47.16
+          args=()
+          if [[ "$APPLY" == true ]]; then args+=(--apply); fi
+          python deployment/azure/deploy.py infrastructure \
+            --config "$RUNNER_TEMP/stlc-deployment/config.json" \
+            --output "$RUNNER_TEMP/stlc-deployment/infrastructure.json" "${args[@]}"
+      - name: Private package access through OIDC
+        if: inputs.operation == 'release' && inputs.apply
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a
+        with:
+          role-to-assume: ${{ vars.AWS_CI_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Install deployment runtime
+        if: inputs.operation == 'release' && inputs.apply
+        env:
+          PACKAGE_DOMAIN: ${{ vars.CODEARTIFACT_DOMAIN }}
+          PACKAGE_OWNER: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+          PACKAGE_REPOSITORY: ${{ vars.CODEARTIFACT_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          : "${PACKAGE_DOMAIN:?}" "${PACKAGE_OWNER:?}" "${PACKAGE_REPOSITORY:?}"
+          aws codeartifact login --tool pip --duration-seconds 900 \
+            --domain "$PACKAGE_DOMAIN" --domain-owner "$PACKAGE_OWNER" \
+            --repository "$PACKAGE_REPOSITORY"
+          python -m pip install --require-hashes -r src/requirements.azure.txt
+          python -m pip check
+      - name: Release plan or apply
+        if: inputs.operation == 'release'
+        env:
+          APPLY: ${{ inputs.apply }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,os
+          from pathlib import Path
+          from deployment.azure.deploy import az,load_config
+          folder=Path(os.environ['RUNNER_TEMP'])/'stlc-deployment'
+          config=load_config(folder/'config.json')
+          deployment=az(config,'deployment','group','show','--resource-group',config['resourceGroup'],'--name','stlc-infrastructure')
+          values={k:v['value'] for k,v in deployment['properties']['outputs'].items()}
+          (folder/'infrastructure.json').write_text(json.dumps(values))
+          PY
+          args=()
+          if [[ "$APPLY" == true ]]; then args+=(--apply); fi
+          python deployment/azure/deploy.py release \
+            --config "$RUNNER_TEMP/stlc-deployment/config.json" \
+            --infrastructure "$RUNNER_TEMP/stlc-deployment/infrastructure.json" \
+            --images "$RUNNER_TEMP/stlc-deployment/images.json" \
+            --output "$RUNNER_TEMP/stlc-deployment/release" "${args[@]}"
+      - name: Retain configuration plan and deployment metadata
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: azure-deployment-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/stlc-deployment/infrastructure.json
+            ${{ runner.temp }}/stlc-deployment/release/*.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Remove transient package login
+        if: always()
+        run: python -m pip config unset global.index-url >/dev/null 2>&1 || true
